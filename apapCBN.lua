@@ -3,7 +3,7 @@
     CBN - compact DeathBall utility suite.
 
     Combat
-      * Auto Parry, Mode 1 (legacy math) / Mode 2 (reference engine)
+      * Auto Parry (reference engine)
       * Parry distance, Blatant, Auto Curve
     Player
       * Auto Ready, Freeze, Phase (stable pass-through; Mode: All / Walls / Ground / Off)
@@ -227,7 +227,6 @@ do
 local CONFIG_UNSET = {}
 local CONFIG_DEFAULTS = {
     AutoParry = true,
-    ParryMode = 2, -- 1 = legacy scratch math, 2 = reference engine
     ParryDistance = 14, -- studs, whole numbers
     Blatant = false,
 
@@ -261,6 +260,8 @@ local CONFIG_DEFAULTS = {
     AutoRejoinHours = 1,
     AutoRejoinMinutes = 15,
     AutoRejoinSeconds = 0,
+    AutoRejoinLatencyOn = true, -- rejoin when server latency stays too high
+    AutoRejoinMaxLatency = 200, -- ms; rejoin after 60s at or above this value
     AutoRejoinMinPlayersOn = true, -- rejoin when other players drop below the minimum
     AutoRejoinMinPlayers = 3, -- 1..10, excludes the local player
     AutoRejoinMinWinsOn = true, -- rejoin when another player has enough wins
@@ -278,7 +279,6 @@ local CONFIG_PERSIST_EXCLUDE = {
 }
 
 local CONFIG_CHOICES = {
-    ParryMode = { [1] = true, [2] = true },
     AutoCurveMode = {
         random = true, nearest = true, farthest = true,
         randomplayer = true, up = true, nearestup = true,
@@ -300,6 +300,7 @@ local CONFIG_NUMBER_RULES = {
     AutoRejoinHours = { min = 0, max = 999, int = true },
     AutoRejoinMinutes = { min = 0, max = 999, int = true },
     AutoRejoinSeconds = { min = 0, max = 999, int = true },
+    AutoRejoinMaxLatency = { min = 0, max = 999999999, int = true },
     AutoRejoinMinPlayers = { min = 1, max = 10, int = true },
     AutoRejoinMinWins = { min = 1, max = 999999, int = true },
 }
@@ -597,7 +598,6 @@ end
 end
 
 RuntimeLog.Log("CONFIG", "AutoParry=" .. tostring(Config.AutoParry)
-    .. " Mode=" .. tostring(Config.ParryMode)
     .. " Distance=" .. tostring(Config.ParryDistance)
     .. " ClashSpam=" .. tostring(CLASH_SPAM_ENABLED)
     .. " AutoSpam=" .. tostring(AUTO_SPAM_ENABLED)
@@ -2259,16 +2259,6 @@ local autoParryModule = makeModule(combatPage, 1, "Auto Parry", {
     end,
 })
 
-makeSegmentedRow(autoParryModule.Inner, 1, "Mode", {
-    { value = 1, label = "1" },
-    { value = 2, label = "2" },
-}, function()
-    return Config.ParryMode
-end, function(value)
-    Config.ParryMode = value
-    if resetParryState then resetParryState() end
-end, 56)
-
 makeSliderRow(autoParryModule.Inner, 2)
 
 makeToggleRow(autoParryModule.Inner, 3, "Blatant", function()
@@ -2454,7 +2444,76 @@ do
             if on and autoRejoinForce then autoRejoinForce() end
         end,
     })
-    makeDropdownRow(rejoinModule.Inner, 1, "Mode", {
+
+    local function makeRejoinSection(order, title)
+        local section = new("Frame", {
+            Name = "Section_" .. title,
+            LayoutOrder = order,
+            Size = UDim2.new(1, 0, 0, 18),
+            BackgroundColor3 = Theme.header,
+            BorderSizePixel = 0,
+        }, rejoinModule.Inner)
+        round(section, 4)
+        new("TextLabel", {
+            BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(7, 0),
+            Size = UDim2.new(1, -14, 1, 0),
+            Font = Enum.Font.GothamBold,
+            Text = title,
+            TextSize = 8,
+            TextColor3 = Theme.accent,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, section)
+    end
+
+    local function makeRejoinOnOff(order, label, get, set, onChanged, opts)
+        opts = opts or {}
+        opts.triggerWidth = opts.triggerWidth or 52
+        opts.itemHeight = opts.itemHeight or 22
+        opts.format = function(value)
+            return value and "ON" or "OFF"
+        end
+        return makeDropdownRow(rejoinModule.Inner, order, label, {
+            { value = false, label = "OFF" },
+            { value = true, label = "ON" },
+        }, function()
+            return get() == true
+        end, function(value)
+            set(value == true)
+            if onChanged then onChanged(value == true) end
+        end, opts)
+    end
+
+    -- Activate after duration: when ON, AutoRejoin starts a countdown as soon
+    -- as AutoRejoin is enabled. When the countdown ends, the selected mode
+    -- (Exact or New server) runs.
+    local delayRows = {}
+    local minPlayerRow = nil
+    local minWinRow = nil
+    local latencyRow = nil
+    local latencyHint = nil
+    local function syncRejoinRows()
+        local on = Config.AutoRejoinDelayOn == true
+        for _, row in ipairs(delayRows) do
+            row.Visible = on
+        end
+        if minPlayerRow then
+            minPlayerRow.Visible = Config.AutoRejoinMinPlayersOn == true
+        end
+        if minWinRow then
+            minWinRow.Visible = Config.AutoRejoinMinWinsOn == true
+        end
+        if latencyRow then
+            latencyRow.Visible = Config.AutoRejoinLatencyOn == true
+        end
+        if latencyHint then
+            latencyHint.Visible = Config.AutoRejoinLatencyOn == true
+        end
+        rejoinModule:resize()
+    end
+
+    makeRejoinSection(1, "SERVER")
+    makeDropdownRow(rejoinModule.Inner, 2, "Mode", {
         { value = "exact", label = "EXACT SERVER", short = "EXACT" },
         { value = "new", label = "NEW SERVER", short = "NEW" },
     }, function()
@@ -2469,46 +2528,20 @@ do
         end,
     })
 
-    -- Activate after duration: when ON, AutoRejoin starts a countdown as soon
-    -- as AutoRejoin is enabled. When the countdown ends, the selected mode
-    -- (Exact or New server) runs.
-    local delayRows = {}
-    local minPlayerRow = nil
-    local minWinRow = nil
-    local function syncRejoinRows()
-        local on = Config.AutoRejoinDelayOn == true
-        for _, row in ipairs(delayRows) do
-            row.Visible = on
-        end
-        if minPlayerRow then
-            minPlayerRow.Visible = Config.AutoRejoinMinPlayersOn == true
-        end
-        if minWinRow then
-            minWinRow.Visible = Config.AutoRejoinMinWinsOn == true
-        end
-        rejoinModule:resize()
-    end
-
-    makeDropdownRow(rejoinModule.Inner, 2, "Activate after duration", {
-        { value = false, label = "OFF" },
-        { value = true, label = "ON" },
-    }, function()
+    makeRejoinSection(3, "ACTIVATE AFTER DURATION")
+    makeRejoinOnOff(4, "Activate after duration", function()
         return Config.AutoRejoinDelayOn == true
     end, function(value)
-        Config.AutoRejoinDelayOn = value == true
+        Config.AutoRejoinDelayOn = value
+    end, function(value)
         syncRejoinRows()
-        if value == true and Config.AutoRejoin and autoRejoinForce then
+        if value and Config.AutoRejoin and autoRejoinForce then
             autoRejoinForce()
         end
     end, {
-        triggerWidth = 52,
-        itemHeight = 22,
         rowHeight = 34,
         wrapLabel = true,
         labelSize = 8,
-        format = function(value)
-            return value and "ON" or "OFF"
-        end,
     })
 
     local function delayFieldChanged()
@@ -2517,33 +2550,34 @@ do
         end
     end
 
-    delayRows[1] = makeNumberInputRow(rejoinModule.Inner, 3, "Hours:", function()
+    delayRows[1] = makeNumberInputRow(rejoinModule.Inner, 5, "Hours:", function()
         return Config.AutoRejoinHours
     end, function(value)
         Config.AutoRejoinHours = value
     end, delayFieldChanged)
-    delayRows[2] = makeNumberInputRow(rejoinModule.Inner, 4, "Minutes:", function()
+    delayRows[2] = makeNumberInputRow(rejoinModule.Inner, 6, "Minutes:", function()
         return Config.AutoRejoinMinutes
     end, function(value)
         Config.AutoRejoinMinutes = value
     end, delayFieldChanged)
-    delayRows[3] = makeNumberInputRow(rejoinModule.Inner, 5, "Seconds:", function()
+    delayRows[3] = makeNumberInputRow(rejoinModule.Inner, 7, "Seconds:", function()
         return Config.AutoRejoinSeconds
     end, function(value)
         Config.AutoRejoinSeconds = value
     end, delayFieldChanged)
 
-    makeToggleRow(rejoinModule.Inner, 6, "Player amount", function()
+    makeRejoinSection(8, "REJOIN CONDITIONS (PRIORITY)")
+    makeRejoinOnOff(9, "Player amount", function()
         return Config.AutoRejoinMinPlayersOn == true
-    end, function(on)
-        Config.AutoRejoinMinPlayersOn = on == true
+    end, function(value)
+        Config.AutoRejoinMinPlayersOn = value
     end, function()
         syncRejoinRows()
     end)
 
-    minPlayerRow = makeSliderRow(rejoinModule.Inner, 7, {
+    minPlayerRow = makeSliderRow(rejoinModule.Inner, 10, {
         name = "MinimumPlayers",
-        label = "Minimum player amount (PRIORITY)",
+        label = "Minimum player amount",
         min = 1,
         max = 10,
         wrapLabel = true,
@@ -2559,15 +2593,15 @@ do
         end,
     })
 
-    makeToggleRow(rejoinModule.Inner, 8, "Player wins", function()
+    makeRejoinOnOff(11, "Player wins", function()
         return Config.AutoRejoinMinWinsOn == true
-    end, function(on)
-        Config.AutoRejoinMinWinsOn = on == true
+    end, function(value)
+        Config.AutoRejoinMinWinsOn = value
     end, function()
         syncRejoinRows()
     end)
 
-    minWinRow = makeNumberInputRow(rejoinModule.Inner, 9, "Minimum wins (PRIORITY)", function()
+    minWinRow = makeNumberInputRow(rejoinModule.Inner, 12, "Minimum wins", function()
         return math.clamp(math.floor(tonumber(Config.AutoRejoinMinWins) or 1500), 1, 999999)
     end, function(value)
         Config.AutoRejoinMinWins = math.clamp(math.floor(value), 1, 999999)
@@ -2580,6 +2614,39 @@ do
         minValue = 1,
         maxValue = 999999,
     })
+
+    makeRejoinOnOff(13, "Latency (ms)", function()
+        return Config.AutoRejoinLatencyOn == true
+    end, function(value)
+        Config.AutoRejoinLatencyOn = value
+    end, function()
+        syncRejoinRows()
+    end)
+
+    latencyRow = makeNumberInputRow(rejoinModule.Inner, 14, "Max latency (ms)", function()
+        return math.clamp(math.floor(tonumber(Config.AutoRejoinMaxLatency) or 200), 0, 999999999)
+    end, function(value)
+        Config.AutoRejoinMaxLatency = math.clamp(math.floor(value), 0, 999999999)
+    end, nil, {
+        name = "MaximumLatency",
+        wrapLabel = true,
+        height = 38,
+        labelSize = 8,
+        boxWidth = 70,
+        minValue = 0,
+        maxValue = 999999999,
+    })
+    latencyHint = new("TextLabel", {
+        Name = "LatencyHint",
+        LayoutOrder = 15,
+        Size = UDim2.new(1, 0, 0, 14),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "60s above limit triggers rejoin.",
+        TextSize = 8,
+        TextColor3 = Theme.muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, rejoinModule.Inner)
     syncRejoinRows()
 end
 
@@ -3293,8 +3360,47 @@ local function mouseTap()
     end)
 end
 
+-- Fire the game's own deflect input. This runs the real client handler and
+-- deflect request with no screen tap, so it also works when the window is
+-- minimised, unfocused, or an unusual size.
+local deflectInputBindable = nil
+
+local function resolveDeflectInput()
+    if deflectInputBindable then return deflectInputBindable end
+    local ok, module = pcall(function()
+        local replicatedFirst = game:GetService("ReplicatedFirst")
+        local core = replicatedFirst:FindFirstChild("Core")
+        return core and core:FindFirstChild("Inputs")
+    end)
+    if not ok or not module then return nil end
+    local okReq, inputs = pcall(require, module)
+    if not okReq or type(inputs) ~= "table" then return nil end
+    local deflect = inputs.Deflect
+    local input = type(deflect) == "table" and deflect.Input or nil
+    local pressed = type(input) == "table" and rawget(input, "Pressed") or nil
+    local bindable = type(pressed) == "table" and rawget(pressed, "Bindable") or nil
+    if bindable then
+        deflectInputBindable = bindable
+        return bindable
+    end
+    return nil
+end
+
+local function fireDeflectInput()
+    local bindable = resolveDeflectInput()
+    if not bindable then return false end
+    local ok = pcall(function() bindable:Fire() end)
+    if not ok then
+        deflectInputBindable = nil
+        return false
+    end
+    lastInjectAt = os.clock()
+    return true
+end
+
 local function parryClick(priority)
     if Config.AutoCurve and autoCurveOnParry then autoCurveOnParry() end
+    if fireDeflectInput() then return end
     if IS_TOUCH_DEVICE then
         sendTouchTap(priority)
     else
@@ -4251,24 +4357,6 @@ local function decideStep(now)
 end
 
 --==== Firing: parry only at real contact / imminent contact ====
--- Project the last decision forward to "now" so the hit test is not stale
--- even if Heartbeat ordering shifts by a frame.
-local function projectBest(best, now)
-    local age = now - lastDecide
-    if age < 0 then age = 0 elseif age > 0.1 then age = 0.1 end
-    local halfAgeSq = 0.5 * age * age
-    local bx = best.bpx + best.Vel.X * age + best.Acc.X * halfAgeSq
-    local by = best.bpy + best.Vel.Y * age + best.Acc.Y * halfAgeSq
-    local bz = best.bpz + best.Vel.Z * age + best.Acc.Z * halfAgeSq
-    local mvx = playerMotion.vx + playerMotion.ax * age
-    local mvy = playerMotion.vy + playerMotion.ay * age
-    local mvz = playerMotion.vz + playerMotion.az * age
-    local dx = bx - (gPlayerX + mvx * age)
-    local dy = by - (gPlayerY + mvy * age)
-    local dz = bz - (gPlayerZ + mvz * age)
-    return age, math.sqrt(dx * dx + dy * dy + dz * dz)
-end
-
 local function tryFire(now, best, atFace)
     -- Hard local floor: never emit more than one parry per 0.2s no matter
     -- how noisy the ball state or how often the target sits in the sphere.
@@ -4285,7 +4373,7 @@ local function tryFire(now, best, atFace)
     return true
 end
 
--- Mode 2 firing, ported from autoparry.lua's fireStep. Clash logic:
+-- Firing, ported from autoparry.lua's fireStep. Clash logic:
 --   * Close-range balls (Radial > 0 and distance <= CloseRangeThreshold)
 --     fire immediately.
 --   * A ball inside the clash radius while its clash window is still open
@@ -4352,27 +4440,6 @@ local function fireReference(now, best, baseR, contactR, faceR, closeR, clashR)
     end
 end
 
--- Mode 1 firing: the current V2 math, kept intact so mode 1 stays exact.
-local function fireLegacy(now, best, baseR, contactR, faceR, closeR, clashR)
-    local age, dist = projectBest(best, now)
-    local contact = dist <= contactR or best.Contact
-    local atFace = dist <= faceR
-    local threat = false
-    if best.Confirmed then
-        if atFace or contact or dist <= closeR or dist <= clashR then
-            threat = true
-        elseif best.Approaching then
-            local effR = best.Radius
-            if effR < baseR then effR = contactR end
-            if best.HitTime <= age + CATCH_MARGIN + SIM_DT or dist <= effR then
-                threat = true
-            end
-        end
-    end
-    if not threat then return end
-    tryFire(now, best, atFace)
-end
-
 local function fireStep(now)
     local best = gBest
     if not best or not Config.AutoParry then return end
@@ -4384,11 +4451,7 @@ local function fireStep(now)
     local closeR = baseR * CLOSE_RATIO
     local clashR = CLASH_RADIUS
 
-    if Config.ParryMode == 2 then
-        fireReference(now, best, baseR, contactR, faceR, closeR, clashR)
-    else
-        fireLegacy(now, best, baseR, contactR, faceR, closeR, clashR)
-    end
+    fireReference(now, best, baseR, contactR, faceR, closeR, clashR)
 end
 
 local spamLast = -1e9
@@ -5356,6 +5419,8 @@ end
 
 --==== Auto Rejoin ====--
 RuntimeLog.Log("SECTION", "Auto Rejoin definitions begin")
+local LATENCY_REJOIN_WAIT = 60
+local LATENCY_CLEAR_GRACE = 2
 local function initAutoRejoin()
     -- Rejoins after a kick or disconnect.
     --   exact - the same server (same JobId)
@@ -5375,11 +5440,43 @@ local function initAutoRejoin()
         delayEnd = nil,
         winCheckAt = 0,
         winHit = false,
+        latencyDeadline = nil,
+        latencySavedDelay = nil,
+        latencyLowAt = nil,
+        latencyPing = nil,
+        latencyCheckAt = 0,
+        latencyPingItem = nil,
     }
     local ServerJson = game:GetService("HttpService")
     local GuiService = game:GetService("GuiService")
     local TeleportService = game:GetService("TeleportService")
     local Localization = game:GetService("LocalizationService")
+    local StatsService = nil
+    pcall(function() StatsService = game:GetService("Stats") end)
+
+    local function readLatencyMs()
+        if StatsService then
+            if not rejoinState.latencyPingItem then
+                local ok, item = pcall(function()
+                    return StatsService.Network.ServerStatsItem["Data Ping"]
+                end)
+                if ok and item then rejoinState.latencyPingItem = item end
+            end
+            if rejoinState.latencyPingItem then
+                local ok, value = pcall(function()
+                    return rejoinState.latencyPingItem:GetValue()
+                end)
+                if ok and type(value) == "number" and value == value then
+                    return value
+                end
+            end
+        end
+        local ok, seconds = pcall(function() return LocalPlayer:GetNetworkPing() end)
+        if ok and type(seconds) == "number" and seconds == seconds and seconds >= 0 then
+            return seconds * 1000
+        end
+        return nil
+    end
     local FATAL_CODES = {
         "DisconnectSecurityKeyMismatch",
         "DisconnectNewSecurityKeyMismatch",
@@ -5871,6 +5968,17 @@ local function initAutoRejoin()
     -- the countdown ends, or with the delay OFF, it rejoins right away.
     autoRejoinForce = function()
         if not Config.AutoRejoin then return end
+        if rejoinState.latencyDeadline ~= nil then
+            -- The latency countdown keeps priority. Remember any new normal
+            -- delay so it can resume if latency drops before the countdown ends.
+            if Config.AutoRejoinDelayOn then
+                local total = totalDelay()
+                rejoinState.latencySavedDelay = total > 0 and total or nil
+            else
+                rejoinState.latencySavedDelay = nil
+            end
+            return
+        end
         if Config.AutoRejoinDelayOn then
             local total = totalDelay()
             if total > 0 then
@@ -5950,6 +6058,11 @@ local function initAutoRejoin()
             rejoinState.delayEnd = nil
             rejoinState.winCheckAt = 0
             rejoinState.winHit = false
+            rejoinState.latencyDeadline = nil
+            rejoinState.latencySavedDelay = nil
+            rejoinState.latencyLowAt = nil
+            rejoinState.latencyPing = nil
+            rejoinState.latencyCheckAt = 0
             return
         end
         local now = os.clock()
@@ -5970,16 +6083,87 @@ local function initAutoRejoin()
             rejoinState.winCheckAt = 0
             rejoinState.winHit = false
         end
+
+        -- Latency rule: when ping stays at or above the limit, run a 60s
+        -- countdown. It pauses the Activate-after-duration timer while active,
+        -- so it has priority over that timer.
+        local latencyRequired = nil
+        if Config.AutoRejoinLatencyOn == true then
+            latencyRequired = math.clamp(
+                math.floor(tonumber(Config.AutoRejoinMaxLatency) or 200),
+                0, 999999999)
+        end
+        if latencyRequired ~= nil then
+            if now >= rejoinState.latencyCheckAt then
+                rejoinState.latencyCheckAt = now + 0.25
+                local raw = readLatencyMs()
+                if raw then
+                    if rejoinState.latencyPing then
+                        rejoinState.latencyPing = rejoinState.latencyPing * 0.6 + raw * 0.4
+                    else
+                        rejoinState.latencyPing = raw
+                    end
+                end
+            end
+            local latencyHit = rejoinState.latencyPing ~= nil
+                and rejoinState.latencyPing >= latencyRequired
+            if latencyHit then
+                rejoinState.latencyLowAt = nil
+                if rejoinState.latencyDeadline == nil then
+                    rejoinState.latencySavedDelay = rejoinState.delayEnd
+                        and math.max(0, rejoinState.delayEnd - now) or nil
+                    rejoinState.delayEnd = nil
+                    rejoinState.latencyDeadline = now + LATENCY_REJOIN_WAIT
+                end
+            elseif rejoinState.latencyDeadline ~= nil then
+                if not rejoinState.latencyLowAt then
+                    rejoinState.latencyLowAt = now
+                end
+                if now - rejoinState.latencyLowAt >= LATENCY_CLEAR_GRACE then
+                    rejoinState.latencyDeadline = nil
+                    rejoinState.latencyLowAt = nil
+                    if Config.AutoRejoinDelayOn and rejoinState.latencySavedDelay ~= nil then
+                        rejoinState.delayEnd = now + rejoinState.latencySavedDelay
+                    end
+                    rejoinState.latencySavedDelay = nil
+                end
+            else
+                rejoinState.latencyLowAt = nil
+            end
+        elseif rejoinState.latencyDeadline ~= nil then
+            rejoinState.latencyDeadline = nil
+            rejoinState.latencyLowAt = nil
+            if Config.AutoRejoinDelayOn and rejoinState.latencySavedDelay ~= nil then
+                rejoinState.delayEnd = now + rejoinState.latencySavedDelay
+            end
+            rejoinState.latencySavedDelay = nil
+        end
+        if latencyRequired == nil then
+            rejoinState.latencyPing = nil
+            rejoinState.latencyCheckAt = 0
+        end
+
         local minPlayersHit = minRequired ~= nil
             and otherPlayerCount() < minRequired
         local minWinsHit = winRequired ~= nil
             and rejoinState.winHit == true
-        -- Minimum player amount and minimum wins have priority over the
-        -- Activate-after-duration timer. When either rule is true, cancel the
-        -- timer and rejoin now.
+        -- Minimum player amount and minimum wins have priority over every
+        -- timer. The latency countdown has priority over the
+        -- Activate-after-duration timer.
         if minPlayersHit or minWinsHit then
             rejoinState.delayEnd = nil
+            rejoinState.latencyDeadline = nil
+            rejoinState.latencySavedDelay = nil
+            rejoinState.latencyLowAt = nil
             startRejoinLoop(true)
+        elseif rejoinState.latencyDeadline ~= nil then
+            if now >= rejoinState.latencyDeadline then
+                rejoinState.latencyDeadline = nil
+                rejoinState.latencySavedDelay = nil
+                rejoinState.latencyLowAt = nil
+                rejoinState.delayEnd = nil
+                startRejoinLoop(true)
+            end
         elseif not Config.AutoRejoinDelayOn and rejoinState.delayEnd ~= nil then
             -- The delay was switched off while waiting: rejoin now.
             rejoinState.delayEnd = nil
